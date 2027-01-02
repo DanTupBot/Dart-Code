@@ -1,8 +1,8 @@
 import { strict as assert } from "assert";
 import { mock } from "node:test";
 import * as vscode from "vscode";
-import { ClientCapabilities, LanguageClient, LanguageClientOptions, ServerCapabilities } from "vscode-languageclient/node";
-import { FileExistence, FileType, FormEnumEntry, FormField, InteractiveFormsFeature, StringValidator, ValidationSeverity } from "../../../shared/vscode/form";
+import { ClientCapabilities, LanguageClient, ServerCapabilities } from "vscode-languageclient/node";
+import { FileExistence, FileType, FormEnumEntry, FormField, InteractiveFormsFeature, InteractiveLanguageClientOptions, InteractiveMiddleware, StringValidator, ValidationSeverity } from "../../../shared/vscode/form";
 
 describe("interactive forms", () => {
 	afterEach("reset mocks", () => mock.reset());
@@ -91,6 +91,195 @@ describe("interactive forms", () => {
 				]);
 			});
 		}
+
+		it("aborts without prompting or executing when command/resolve returns undefined", async () => {
+			const showInputBoxMock = mock.method(vscode.window, "showInputBox", () => Promise.resolve("unexpected"));
+
+			const flow = await runInteractiveFormTest({
+				command: "fooCommand",
+				commandArguments: ["barArg"],
+				onResolve: () => undefined,
+			});
+
+			assert.equal(flow.resolveCallCount, 1);
+			assert.equal(flow.result, undefined);
+			assert.equal(showInputBoxMock.mock.callCount(), 0);
+			assert.equal(flow.nextMock.mock.callCount(), 0);
+			assert.equal(flow.executeCallRequestParams, null);
+		});
+	});
+
+	describe("middleware and request errors", () => {
+		const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
+		const getRequestMethod = (type: unknown) =>
+			type && typeof type === "object" && "method" in type && typeof type.method === "string"
+				? type.method
+				: undefined;
+
+		it("delegates to existing executeCommand middleware when interactive commands are unsupported", async () => {
+			const middlewareCalls: Array<{ cmd: string; args: unknown[] }> = [];
+			const flow = await runInteractiveFormTest({
+				serverCapabilities: {},
+				command: "fooCommand",
+				commandArguments: ["barArg"],
+				middleware: {
+					executeCommand: (cmd, args, next) => {
+						middlewareCalls.push({ cmd, args });
+						void next(cmd, args);
+						return "from-middleware";
+					},
+				},
+			});
+
+			assert.deepEqual(middlewareCalls, [{ cmd: "fooCommand", args: ["barArg"] }]);
+			assert.equal(flow.nextMock.mock.callCount(), 1);
+			assert.equal(flow.result, "from-middleware");
+		});
+
+		it("delegates to existing executeCommand middleware with resolved command and defaults omitted arguments to []", async () => {
+			const middlewareCalls: Array<{ cmd: string; args: unknown[] }> = [];
+			const flow = await runInteractiveFormTest({
+				command: "fooCommand",
+				commandArguments: ["barArg"],
+				onResolve: () => ({
+					command: "resolvedCommand",
+					formFields: [],
+				}),
+				middleware: {
+					executeCommand: (cmd, args, next) => {
+						middlewareCalls.push({ cmd, args });
+						void next(cmd, args);
+						return "resolved-middleware-result";
+					},
+				},
+			});
+
+			assert.deepEqual(middlewareCalls, [{ cmd: "resolvedCommand", args: [] }]);
+			assert.equal(flow.nextMock.mock.callCount(), 1);
+			assert.deepEqual(flow.nextMock.mock.calls[0].arguments, ["resolvedCommand", []]);
+			assert.equal(flow.result, "resolved-middleware-result");
+		});
+
+		it("routes resolve, listEnum, and execute requests through interactive middleware hooks", async () => {
+			const hooksCalled: string[] = [];
+			const quickPick = createQuickPickMock();
+			mock.method(vscode.window, "createQuickPick", () => quickPick);
+
+			const flowPromise = runInteractiveFormTest({
+				formFields: [
+					{
+						id: "choice",
+						description: "Pick one",
+						type: { kind: "lazyEnum", source: "items" },
+						required: true,
+					},
+				],
+				lazyEnumEntries: [{ value: "raw", description: "Raw" }],
+				middleware: {
+					interactiveResolveCommand: (param, next) => {
+						hooksCalled.push("resolve");
+						return next({ ...param, arguments: [...(param.arguments ?? []), "mwArg"] });
+					},
+					interactiveListEnum: async (param, next) => {
+						hooksCalled.push("listEnum");
+						const entries = await next(param);
+						return entries?.map((entry) => ({ ...entry, description: `${entry.description} (mw)` }));
+					},
+					interactiveExecuteCommand: (cmd, args, answers, next) => {
+						hooksCalled.push("execute");
+						return next(`${cmd}:mw`, args, answers);
+					},
+				},
+			});
+
+			await quickPick.shown;
+			await flushMicrotasks();
+			assert.equal(quickPick.items[0]?.label, "Raw (mw)");
+			quickPick.selectedItems = [quickPick.items[0]];
+			quickPick.fireAccept();
+
+			const flow = await flowPromise;
+			assert.deepEqual(hooksCalled, ["resolve", "listEnum", "resolve", "execute"]);
+			assert.deepEqual(flow.resolveCallRequestParams[0].arguments, ["testArg1", "mwArg"]);
+			assert.equal(flow.executeCallRequestParams.command, "testCommand:mw");
+			assert.deepEqual(flow.executeCallRequestParams.formAnswers, [{ id: "choice", value: "raw" }]);
+		});
+
+		it("delegates failed command/resolve requests to client.handleFailedRequest", async () => {
+			const failedRequests: Array<{ method: string | undefined; error: unknown }> = [];
+			const flow = await runInteractiveFormTest({
+				onResolve: () => Promise.reject(new Error("resolve boom")),
+				handleFailedRequest: (type, _token, requestError) => {
+					failedRequests.push({ method: getRequestMethod(type), error: requestError });
+					return undefined;
+				},
+			});
+
+			assert.equal(flow.result, undefined);
+			assert.equal(flow.executeCallRequestParams, null);
+			assert.equal(failedRequests.length, 1);
+			assert.equal(failedRequests[0].method, "command/resolve");
+			assert.match(String(failedRequests[0].error), /resolve boom/);
+		});
+
+		it("delegates failed workspace/executeCommand requests to client.handleFailedRequest", async () => {
+			mock.method(vscode.window, "showInputBox", () => Promise.resolve("value"));
+			const failedRequests: Array<{ method: string | undefined; error: unknown }> = [];
+			const flow = await runInteractiveFormTest({
+				formFields: [
+					{
+						id: "name",
+						description: "Name",
+						type: { kind: "string" },
+						required: true,
+					},
+				],
+				onExecute: () => Promise.reject(new Error("execute boom")),
+				handleFailedRequest: (type, _token, requestError) => {
+					failedRequests.push({ method: getRequestMethod(type), error: requestError });
+					return "handled-execute-error";
+				},
+			});
+
+			assert.equal(flow.result, "handled-execute-error");
+			assert.equal(failedRequests.length, 1);
+			assert.equal(failedRequests[0].method, "workspace/executeCommand");
+			assert.match(String(failedRequests[0].error), /execute boom/);
+		});
+
+		it("delegates failed interactive/listEnum requests to client.handleFailedRequest", async () => {
+			const quickPick = createQuickPickMock();
+			mock.method(vscode.window, "createQuickPick", () => quickPick);
+
+			const failedRequests: Array<{ method: string | undefined; error: unknown }> = [];
+			const flowPromise = runInteractiveFormTest({
+				formFields: [
+					{
+						id: "choice",
+						description: "Pick one",
+						type: { kind: "lazyEnum", source: "items" },
+						required: true,
+					},
+				],
+				onListEnum: () => Promise.reject(new Error("listEnum boom")),
+				handleFailedRequest: (type, _token, requestError) => {
+					failedRequests.push({ method: getRequestMethod(type), error: requestError });
+					return undefined;
+				},
+			});
+
+			await quickPick.shown;
+			await flushMicrotasks();
+			assert.equal(quickPick.busy, false);
+			assert.deepEqual(quickPick.items, []);
+			quickPick.hide();
+
+			const flow = await flowPromise;
+			assert.equal(flow.result, undefined);
+			assert.equal(failedRequests.length, 1);
+			assert.equal(failedRequests[0].method, "interactive/listEnum");
+			assert.match(String(failedRequests[0].error), /listEnum boom/);
+		});
 	});
 
 	describe("field types", () => {
@@ -303,6 +492,24 @@ describe("interactive forms", () => {
 					{ id: "enable", value: true }
 				]);
 			});
+
+			it("cancels execution when QuickPick is dismissed", async () => {
+				mock.method(vscode.window, "showQuickPick", () => Promise.resolve(undefined));
+
+				const flow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "enable",
+							description: "Enable feature?",
+							type: { kind: "bool" },
+							required: true,
+						},
+					],
+				});
+
+				assert.equal(flow.executeCallRequestParams, null);
+				assert.equal(flow.result, undefined);
+			});
 		});
 
 		describe("enum", () => {
@@ -339,6 +546,33 @@ describe("interactive forms", () => {
 					{ id: "env", value: "prod" }
 				]);
 			});
+
+			it("falls back to value when entry description is empty and aborts when dismissed", async () => {
+				const showQuickPickMock = mock.method(vscode.window, "showQuickPick", (items: vscode.QuickPickItem[]) => {
+					assert.deepEqual(items, [
+						{ label: "plain", description: undefined, value: "plain" },
+					]);
+					return Promise.resolve(undefined);
+				});
+
+				const flow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "env",
+							description: "Select environment",
+							type: {
+								kind: "enum",
+								entries: [{ value: "plain", description: "" }],
+							},
+							required: true,
+						},
+					],
+				});
+
+				assert.equal(showQuickPickMock.mock.callCount(), 1);
+				assert.equal(flow.executeCallRequestParams, null);
+				assert.equal(flow.result, undefined);
+			});
 		});
 
 		describe("lazy enum", () => {
@@ -363,52 +597,6 @@ describe("interactive forms", () => {
 					activeQuickPick.fireHide();
 				activeQuickPick = undefined;
 			});
-
-			function createQuickPickMock({ deferHide = false }: { deferHide?: boolean } = {}) {
-				const onDidChangeValueCallbacks: Array<(v: string) => void> = [];
-				const onDidAcceptCallbacks: Array<() => void> = [];
-				const onDidHideCallbacks: Array<() => void> = [];
-				let shownResolve: (() => void) | undefined;
-				const shown = new Promise<void>((resolve) => {
-					shownResolve = resolve;
-				});
-				const fireHide = () => onDidHideCallbacks.forEach((cb) => cb());
-
-				const quickPick = {
-					title: "",
-					placeholder: "",
-					matchOnDescription: false,
-					busy: false,
-					disposed: false,
-					items: [] as Array<vscode.QuickPickItem & { value: string }>,
-					selectedItems: [] as Array<vscode.QuickPickItem & { value: string }>,
-					shown,
-					onDidChangeValue: (cb: (v: string) => void) => {
-						onDidChangeValueCallbacks.push(cb);
-						return { dispose: () => { } };
-					},
-					onDidAccept: (cb: () => void) => {
-						onDidAcceptCallbacks.push(cb);
-						return { dispose: () => { } };
-					},
-					onDidHide: (cb: () => void) => {
-						onDidHideCallbacks.push(cb);
-						return { dispose: () => { } };
-					},
-					show: () => shownResolve?.(),
-					hide: () => {
-						if (!deferHide)
-							fireHide();
-					},
-					dispose: () => {
-						quickPick.disposed = true;
-					},
-					fireChangeValue: (value: string) => onDidChangeValueCallbacks.forEach((cb) => cb(value)),
-					fireAccept: () => onDidAcceptCallbacks.forEach((cb) => cb()),
-					fireHide,
-				};
-				return quickPick;
-			}
 
 			function stubQuickPick(options?: { deferHide?: boolean }) {
 				const quickPick = createQuickPickMock(options);
@@ -604,6 +792,42 @@ describe("interactive forms", () => {
 					{ id: "lazy", value: "final-val" }
 				]);
 			});
+
+			it("debounces rapid input changes and handles identical value/description, undefined response, and empty accept", async () => {
+				mock.timers.enable({ apis: ["setTimeout"] });
+				const { quickPick } = stubQuickPick();
+				const queries: string[] = [];
+				const flowPromise = runInteractiveFormTest({
+					formFields: lazyEnumFormFields,
+					onListEnum: (query) => {
+						queries.push(query);
+						if (query === "")
+							return [{ value: "same", description: "same" }];
+						return undefined;
+					},
+				});
+
+				await quickPick.shown;
+				await flushMicrotasks();
+				assert.deepEqual(quickPick.items, [{ label: "same", detail: undefined, value: "same" }]);
+
+				quickPick.fireChangeValue("a");
+				mock.timers.tick(200);
+				quickPick.fireChangeValue("ab");
+				mock.timers.tick(400);
+				await flushMicrotasks();
+
+				assert.deepEqual(queries, ["", "ab"]);
+				assert.deepEqual(quickPick.items, []);
+				assert.equal(quickPick.busy, false);
+
+				quickPick.selectedItems = [];
+				quickPick.fireAccept();
+
+				const flow = await flowPromise;
+				assert.equal(flow.executeCallRequestParams, null);
+				assert.equal(flow.result, undefined);
+			});
 		});
 
 		describe("file input", () => {
@@ -699,6 +923,152 @@ describe("interactive forms", () => {
 				assert.equal(showOpenDialogMock.mock.callCount(), 1);
 				assert.deepEqual(flow.executeCallRequestParams.formAnswers, [
 					{ id: "anyFile", value: "file:///workspace/selected.dart" }
+				]);
+			});
+
+			it("uses folder labels, omits filters, and applies fallback titles for directory-only fields", async () => {
+				const showQuickPickMock = mock.method(vscode.window, "showQuickPick", (items: vscode.QuickPickItem[], options: vscode.QuickPickOptions) => {
+					assert.equal(options.placeHolder, "Select folder action");
+					assert.equal(items[0].label, "$(folder) Select Existing Folder");
+					assert.equal(items[1].label, "$(new-folder) Create New Folder");
+					return Promise.resolve(items[0]);
+				});
+				const showOpenDialogMock = mock.method(vscode.window, "showOpenDialog", (options: vscode.OpenDialogOptions) => {
+					assert.equal(options.canSelectFiles, false);
+					assert.equal(options.canSelectFolders, true);
+					assert.equal(options.filters, undefined);
+					assert.equal(options.title, "Select Existing Folder");
+					return Promise.resolve([vscode.Uri.parse("file:///workspace/dir")]);
+				});
+
+				// eslint-disable-next-line no-bitwise
+				const combinationExistence = FileExistence.New | FileExistence.Existing;
+				const flow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "folder",
+							description: "",
+							type: {
+								kind: "file",
+								existence: combinationExistence,
+								type: FileType.Directory,
+								filters: ["dart"],
+							},
+							required: true,
+						},
+					],
+				});
+
+				assert.equal(showQuickPickMock.mock.callCount(), 1);
+				assert.equal(showOpenDialogMock.mock.callCount(), 1);
+				assert.deepEqual(flow.executeCallRequestParams.formAnswers, [
+					{ id: "folder", value: "file:///workspace/dir" },
+				]);
+			});
+
+			it("falls back to allowing both files and folders when FileType allows neither", async () => {
+				const showQuickPickMock = mock.method(vscode.window, "showQuickPick", (items: vscode.QuickPickItem[]) => {
+					assert.equal(items[0].label, "$(file) Select Existing File or Folder");
+					assert.equal(items[1].label, "$(new-file) Create New File or Folder");
+					return Promise.resolve(items[0]);
+				});
+				const showOpenDialogMock = mock.method(vscode.window, "showOpenDialog", (options: vscode.OpenDialogOptions) => {
+					assert.equal(options.canSelectFiles, true);
+					assert.equal(options.canSelectFolders, true);
+					return Promise.resolve(undefined);
+				});
+
+				const flow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "entry",
+							description: "Pick entry",
+							type: {
+								kind: "file",
+								type: 0 as FileType,
+							},
+							required: true,
+						},
+					],
+				});
+
+				assert.equal(showQuickPickMock.mock.callCount(), 1);
+				assert.equal(showOpenDialogMock.mock.callCount(), 1);
+				assert.equal(flow.executeCallRequestParams, null);
+				assert.equal(flow.result, undefined);
+			});
+
+			it("aborts when the file action QuickPick is cancelled", async () => {
+				const showQuickPickCancel = mock.method(vscode.window, "showQuickPick", () => Promise.resolve(undefined));
+				const showOpenDialogMock = mock.method(vscode.window, "showOpenDialog", () => Promise.resolve(undefined));
+				const showSaveDialogMock = mock.method(vscode.window, "showSaveDialog", () => Promise.resolve(undefined));
+
+				const cancelledActionFlow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "anyFile",
+							description: "",
+							type: { kind: "file", type: FileType.Regular },
+							required: true,
+						},
+					],
+				});
+
+				assert.equal(showQuickPickCancel.mock.callCount(), 1);
+				assert.equal(showOpenDialogMock.mock.callCount(), 0);
+				assert.equal(showSaveDialogMock.mock.callCount(), 0);
+				assert.equal(cancelledActionFlow.result, undefined);
+			});
+
+			it("aborts when the fallback save dialog is cancelled", async () => {
+				const showQuickPickCreate = mock.method(vscode.window, "showQuickPick", (items: vscode.QuickPickItem[]) => Promise.resolve(items[1]));
+				const showSaveDialogCancel = mock.method(vscode.window, "showSaveDialog", (options: vscode.SaveDialogOptions) => {
+					assert.equal(options.title, "Create New File");
+					return Promise.resolve(undefined);
+				});
+
+				const cancelledSaveFlow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "newFile",
+							description: "",
+							type: { kind: "file", type: FileType.Regular },
+							required: true,
+						},
+					],
+				});
+
+				assert.equal(showQuickPickCreate.mock.callCount(), 1);
+				assert.equal(showSaveDialogCancel.mock.callCount(), 1);
+				assert.equal(cancelledSaveFlow.executeCallRequestParams, null);
+				assert.equal(cancelledSaveFlow.result, undefined);
+			});
+
+			it("stops walking ancestors at the URI root when no existing resource is found", async () => {
+				const showOpenDialogMock = mock.method(vscode.window, "showOpenDialog", (options: vscode.OpenDialogOptions) => {
+					assert.equal(options.defaultUri?.toString(), "nonexistent-scheme:/");
+					return Promise.resolve([vscode.Uri.parse("file:///workspace/app.dart")]);
+				});
+
+				const flow = await runInteractiveFormTest({
+					formFields: [
+						{
+							id: "existingFile",
+							description: "Select file",
+							type: {
+								kind: "file",
+								existence: FileExistence.Existing,
+								type: FileType.Regular,
+							},
+							required: true,
+							default: "nonexistent-scheme:///a/b/c",
+						},
+					],
+				});
+
+				assert.equal(showOpenDialogMock.mock.callCount(), 1);
+				assert.deepEqual(flow.executeCallRequestParams.formAnswers, [
+					{ id: "existingFile", value: "file:///workspace/app.dart" },
 				]);
 			});
 		});
@@ -938,6 +1308,91 @@ describe("interactive forms", () => {
 			assert.ok(warnings.some((w: string) => w.includes("exceeds the maximum allowed attempts")));
 		});
 
+		it("preserves valid previous answers and pre-fills errored fields on retry", async () => {
+			const showWarningMessageMock = mock.method(vscode.window, "showWarningMessage", () => Promise.resolve(undefined));
+			const inputOptions: vscode.InputBoxOptions[] = [];
+			let inputCall = 0;
+			mock.method(vscode.window, "showInputBox", (options: vscode.InputBoxOptions) => {
+				inputOptions.push(options);
+				inputCall++;
+				if (inputCall === 1)
+					return Promise.resolve("validName");
+				if (inputCall === 2)
+					return Promise.resolve("99");
+				return Promise.resolve("42");
+			});
+
+			const flow = await runInteractiveFormTest({
+				onResolve: (requestParams, callCount) => {
+					if (callCount === 1) {
+						return {
+							command: requestParams.command,
+							arguments: requestParams.arguments,
+							formFields: [
+								{ id: "name", description: "Name", type: { kind: "string" }, required: true },
+								{ id: "count", description: "Count", type: { kind: "number" }, required: true, default: 10 },
+							],
+						};
+					}
+					if (callCount === 2) {
+						return {
+							command: requestParams.command,
+							arguments: requestParams.arguments,
+							formAnswers: requestParams.formAnswers,
+							formFields: [
+								{ id: "name", description: "Name", type: { kind: "string" }, required: true },
+								{ id: "count", description: "Count", type: { kind: "number" }, required: true, default: 10, error: "Must be <= 50" },
+							],
+						};
+					}
+					return {
+						command: requestParams.command,
+						arguments: requestParams.arguments,
+						formAnswers: requestParams.formAnswers,
+					};
+				},
+			});
+
+			assert.equal(inputOptions.length, 3);
+			assert.equal(inputOptions[1].value, "10");
+			assert.equal(inputOptions[2].prompt, "Count");
+			assert.equal(inputOptions[2].value, "99");
+			const warnings = showWarningMessageMock.mock.calls.map((c) => c.arguments[0]);
+			assert.deepEqual(warnings, ["Question 2: Must be <= 50"]);
+			assert.deepEqual(flow.executeCallRequestParams.formAnswers, [
+				{ id: "name", value: "validName" },
+				{ id: "count", value: 42 },
+			]);
+		});
+
+		it("cancels execution if the user cancels a number, list, or unknown field prompt", async () => {
+			mock.method(vscode.window, "showInputBox", () => Promise.resolve(undefined));
+
+			const numberFlow = await runInteractiveFormTest({
+				formFields: [
+					{ id: "count", description: "Count", type: { kind: "number" }, required: true },
+				],
+			});
+			assert.equal(numberFlow.executeCallRequestParams, null);
+			assert.equal(numberFlow.result, undefined);
+
+			const listFlow = await runInteractiveFormTest({
+				formFields: [
+					{ id: "tags", description: "Tags", type: { kind: "list", elementType: { kind: "string" } }, required: true },
+				],
+			});
+			assert.equal(listFlow.executeCallRequestParams, null);
+			assert.equal(listFlow.result, undefined);
+
+			const unknownFlow = await runInteractiveFormTest({
+				formFields: [
+					{ id: "mystery", description: "Mystery", type: { kind: "unknown" } as unknown as FormField["type"], required: true },
+				],
+			});
+			assert.equal(unknownFlow.executeCallRequestParams, null);
+			assert.equal(unknownFlow.result, undefined);
+		});
+
 		it("cancels execution if the user cancels an input prompt", async () => {
 			const showInputBoxMock = mock.method(vscode.window, "showInputBox", () => Promise.resolve(undefined));
 
@@ -960,6 +1415,52 @@ describe("interactive forms", () => {
 	});
 });
 
+
+function createQuickPickMock({ deferHide = false }: { deferHide?: boolean } = {}) {
+	const onDidChangeValueCallbacks: Array<(v: string) => void> = [];
+	const onDidAcceptCallbacks: Array<() => void> = [];
+	const onDidHideCallbacks: Array<() => void> = [];
+	let shownResolve: (() => void) | undefined;
+	const shown = new Promise<void>((resolve) => {
+		shownResolve = resolve;
+	});
+	const fireHide = () => onDidHideCallbacks.forEach((cb) => cb());
+
+	const quickPick = {
+		title: "",
+		placeholder: "",
+		matchOnDescription: false,
+		busy: false,
+		disposed: false,
+		items: [] as Array<vscode.QuickPickItem & { value: string }>,
+		selectedItems: [] as Array<vscode.QuickPickItem & { value: string }>,
+		shown,
+		onDidChangeValue: (cb: (v: string) => void) => {
+			onDidChangeValueCallbacks.push(cb);
+			return { dispose: () => { } };
+		},
+		onDidAccept: (cb: () => void) => {
+			onDidAcceptCallbacks.push(cb);
+			return { dispose: () => { } };
+		},
+		onDidHide: (cb: () => void) => {
+			onDidHideCallbacks.push(cb);
+			return { dispose: () => { } };
+		},
+		show: () => shownResolve?.(),
+		hide: () => {
+			if (!deferHide)
+				fireHide();
+		},
+		dispose: () => {
+			quickPick.disposed = true;
+		},
+		fireChangeValue: (value: string) => onDidChangeValueCallbacks.forEach((cb) => cb(value)),
+		fireAccept: () => onDidAcceptCallbacks.forEach((cb) => cb()),
+		fireHide,
+	};
+	return quickPick;
+}
 
 /**
  * Helper to run form tests and verify command execution/resolution flow.
@@ -984,9 +1485,17 @@ async function runInteractiveFormTest(params: {
 	commandArguments?: string[];
 	// Optional custom handler for `interactive/listEnum` queries.
 	onListEnum?: (query: string) => FormEnumEntry[] | Promise<FormEnumEntry[] | undefined> | undefined;
+	// Optional custom handler for `command/resolve` requests.
+	onResolve?: (requestParams: Record<string, unknown>, callCount: number) => unknown;
+	// Optional custom handler for `workspace/executeCommand` requests.
+	onExecute?: (requestParams: Record<string, unknown>) => unknown;
+	// Optional middleware registered on clientOptions before installing InteractiveFormsFeature.
+	middleware?: InteractiveMiddleware;
+	// Optional override for `client.handleFailedRequest`.
+	handleFailedRequest?: (type: unknown, token: unknown, requestError: unknown, defaultValue: unknown) => unknown;
 }) {
 	// Options passed to the client. Our middleware gets installed here.
-	const clientOptions: LanguageClientOptions = {};
+	const clientOptions: InteractiveLanguageClientOptions = params.middleware ? { middleware: params.middleware } : {};
 
 	// How many times `/resolve` was called.
 	let resolveCallCount = 0;
@@ -1013,6 +1522,8 @@ async function runInteractiveFormTest(params: {
 			if (method === "command/resolve") {
 				resolveCallCount++;
 				resolveCallRequestParams.push({ ...requestParams });
+				if (params.onResolve)
+					return params.onResolve(requestParams, resolveCallCount);
 				if (resolveCallCount === 1 || params.returnFormFieldsIndefinitely) {
 					return {
 						command: requestParams.command,
@@ -1040,11 +1551,15 @@ async function runInteractiveFormTest(params: {
 				assert.ok(requestParams.command);
 				assert.ok(requestParams.arguments);
 				executeCallRequestParams = requestParams;
+				if (params.onExecute)
+					return params.onExecute(requestParams);
 				return { success: true };
 			}
 			throw new Error(`Unknown request to mock client: ${method}`);
 		},
-		handleFailedRequest: (_type: unknown, _value: unknown, requestError: unknown, _token: unknown) => {
+		handleFailedRequest: (type: unknown, token: unknown, requestError: unknown, defaultValue: unknown) => {
+			if (params.handleFailedRequest)
+				return params.handleFailedRequest(type, token, requestError, defaultValue);
 			throw requestError;
 		}
 	} as unknown as LanguageClient;
