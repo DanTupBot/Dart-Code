@@ -5,7 +5,23 @@ import { ClientCapabilities, LanguageClient, ServerCapabilities } from "vscode-l
 import { FileExistence, FileType, FormEnumEntry, FormField, InteractiveFormsFeature, InteractiveLanguageClientOptions, InteractiveMiddleware, StringValidator, ValidationSeverity } from "../../../shared/vscode/form";
 
 describe("interactive forms", () => {
-	afterEach("reset mocks", () => mock.reset());
+	const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
+	let activeQuickPick: ReturnType<typeof createQuickPickMock> | undefined;
+
+	afterEach("reset mocks", () => {
+		mock.timers.reset();
+		if (activeQuickPick && !activeQuickPick.disposed)
+			activeQuickPick.fireHide();
+		activeQuickPick = undefined;
+		mock.reset();
+	});
+
+	function stubQuickPick(options?: { deferHide?: boolean }) {
+		const quickPick = createQuickPickMock(options);
+		activeQuickPick = quickPick;
+		const createQuickPickMockFn = mock.method(vscode.window, "createQuickPick", () => quickPick);
+		return { quickPick, createQuickPickMockFn };
+	}
 
 	it("fills client capabilities with supported inputs", () => {
 		const mockClient = {
@@ -110,7 +126,6 @@ describe("interactive forms", () => {
 	});
 
 	describe("middleware and request errors", () => {
-		const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
 		const getRequestMethod = (type: unknown) =>
 			type && typeof type === "object" && "method" in type && typeof type.method === "string"
 				? type.method
@@ -162,8 +177,7 @@ describe("interactive forms", () => {
 
 		it("routes resolve, listEnum, and execute requests through interactive middleware hooks", async () => {
 			const hooksCalled: string[] = [];
-			const quickPick = createQuickPickMock();
-			mock.method(vscode.window, "createQuickPick", () => quickPick);
+			const { quickPick } = stubQuickPick();
 
 			const flowPromise = runInteractiveFormTest({
 				formFields: [
@@ -248,8 +262,7 @@ describe("interactive forms", () => {
 		});
 
 		it("delegates failed interactive/listEnum requests to client.handleFailedRequest", async () => {
-			const quickPick = createQuickPickMock();
-			mock.method(vscode.window, "createQuickPick", () => quickPick);
+			const { quickPick } = stubQuickPick();
 
 			const failedRequests: Array<{ method: string | undefined; error: unknown }> = [];
 			const flowPromise = runInteractiveFormTest({
@@ -576,7 +589,6 @@ describe("interactive forms", () => {
 		});
 
 		describe("lazy enum", () => {
-			const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
 			const lazyEnumFormFields: FormField[] = [
 				{
 					id: "lazy",
@@ -588,22 +600,6 @@ describe("interactive forms", () => {
 					required: true
 				}
 			];
-
-			let activeQuickPick: ReturnType<typeof createQuickPickMock> | undefined;
-
-			afterEach("cleanup lazy enum", () => {
-				mock.timers.reset();
-				if (activeQuickPick && !activeQuickPick.disposed)
-					activeQuickPick.fireHide();
-				activeQuickPick = undefined;
-			});
-
-			function stubQuickPick(options?: { deferHide?: boolean }) {
-				const quickPick = createQuickPickMock(options);
-				activeQuickPick = quickPick;
-				const createQuickPickMockFn = mock.method(vscode.window, "createQuickPick", () => quickPick);
-				return { quickPick, createQuickPickMockFn };
-			}
 
 			function createDeferredListEnum(initialEntries: FormEnumEntry[]) {
 				const pending = new Map<string, { resolve: (entries: FormEnumEntry[] | undefined) => void; reject: (err: Error) => void }>();
@@ -1365,14 +1361,15 @@ describe("interactive forms", () => {
 			]);
 		});
 
-		it("cancels execution if the user cancels a number, list, or unknown field prompt", async () => {
-			mock.method(vscode.window, "showInputBox", () => Promise.resolve(undefined));
+		it("aborts when the user cancels a number or list prompt, or encounters an unknown field type", async () => {
+			const showInputBoxMock = mock.method(vscode.window, "showInputBox", () => Promise.resolve(undefined));
 
 			const numberFlow = await runInteractiveFormTest({
 				formFields: [
 					{ id: "count", description: "Count", type: { kind: "number" }, required: true },
 				],
 			});
+			assert.equal(showInputBoxMock.mock.callCount(), 1);
 			assert.equal(numberFlow.executeCallRequestParams, null);
 			assert.equal(numberFlow.result, undefined);
 
@@ -1381,6 +1378,7 @@ describe("interactive forms", () => {
 					{ id: "tags", description: "Tags", type: { kind: "list", elementType: { kind: "string" } }, required: true },
 				],
 			});
+			assert.equal(showInputBoxMock.mock.callCount(), 2);
 			assert.equal(listFlow.executeCallRequestParams, null);
 			assert.equal(listFlow.result, undefined);
 
@@ -1389,6 +1387,7 @@ describe("interactive forms", () => {
 					{ id: "mystery", description: "Mystery", type: { kind: "unknown" } as unknown as FormField["type"], required: true },
 				],
 			});
+			assert.equal(showInputBoxMock.mock.callCount(), 2);
 			assert.equal(unknownFlow.executeCallRequestParams, null);
 			assert.equal(unknownFlow.result, undefined);
 		});
